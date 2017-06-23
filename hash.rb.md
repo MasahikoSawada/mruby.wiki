@@ -208,8 +208,9 @@ mrb_hash_aget()
         -> 中で__hash_func(mrb,key)が呼ばれる。__hash_func()の実体は、KHASH_DEFINE()の第５引数で指定していて
 　　　　　　　　　Hashクラスの場合は、KHASH_DEFINE (ht, mrb_value, mrb_hash_value, TRUE, mrb_hash_ht_hash_func, 
 　　　　　　　　　mrb_hash_ht_hash_equal)としているので、mrb_hash_ht_hash_funcが呼ばれる
-          -> mrb_hash_ht_hash_func(mrb, key)
+          -> k = mrb_hash_ht_hash_func(mrb, key)
              -> ここで実際にHash値の計算が行われる。
+          -> kを使って、値が一致するまで見つける。mrubyのHashはオープン○○法を採用している。
 ★Hash値を元に値を取得する所(mrb_hash_get()の戻り値を元に)
     -> return kh_value(h, k).v
       -> kh_value(h, x)は (h)->vals[x]と定義
@@ -222,3 +223,81 @@ mrb_hash_aget()
            -------------------
 　　　　　　　　これを返し、最終的にはこれもvが返る。
 ```
+
+# 格納(mrb_hash_aset)
+Hashへの値格納のエントリとなる関数は、`mrb_hash_aset`だが実体は、`mrb_hash_set（mrb, self, keyl, val)`である。
+```c
+MRB_API void
+mrb_hash_set(mrb_state *mrb, mrb_value hash, mrb_value key, mrb_value val)
+{
+  khash_t(ht) *h;
+  khiter_t k;
+  int r;
+
+  mrb_hash_modify(mrb, hash); /* hashが凍結されていたらerrorになる */
+  h = RHASH_TBL(hash);
+
+  if (!h) h = RHASH_TBL(hash) = kh_init(ht, mrb); /* hashがない場合は、初期化 */
+  k = kh_put2(ht, mrb, h, key, &r);
+  kh_value(h, k).v = val;
+
+  if (r != 0) {
+    /* expand */
+    int ai = mrb_gc_arena_save(mrb);
+    key = kh_key(h, k) = KEY(key);
+    mrb_gc_arena_restore(mrb, ai);
+    kh_value(h, k).n = kh_size(h)-1;
+  }
+
+  mrb_field_write_barrier_value(mrb, (struct RBasic*)RHASH(hash), key);
+  mrb_field_write_barrier_value(mrb, (struct RBasic*)RHASH(hash), val);
+  return;
+}
+```
+
+本当の実体である、`kh_put2()`のコードは以下の通り。**当たり前だけど、この関数はHashにキーを入れるところまで**。そこにValueを入れるのは`mrb_hash_set`内の`kh_puts`の後続の処理。
+
+```c
+khint_t kh_put_##name(mrb_state *mrb, kh_##name##_t *h, khkey_t key, int *ret) \
+{                                                                     \
+  khint_t k, del_k, step = 0;                                         \
+  if (h->n_occupied >= khash_upper_bound(h)) {                        \ // これ以上Hashに値を入れられない場合はHashを拡張
+    kh_resize_##name(mrb, h, h->n_buckets*2);                         \
+  }                                                                   \
+  k = __hash_func(mrb,key) & khash_mask(h);                           \ // Hash値を取得
+  del_k = kh_end(h);                                                  \
+  while (!__ac_isempty(h->ed_flags, k)) {                             \ // kの位置が空でない間…
+    if (!__ac_isdel(h->ed_flags, k)) {                                \ // kの位置が削除済みでない
+      if (__hash_equal(mrb,h->keys[k], key)) {                        \ // kの位置にあるものと今入れたいものが一致したら
+        if (ret) *ret = 0;                                            \
+        return k;                                                     \ // その位置kを返す
+      }                                                               \
+    }                                                                 \
+    else if (del_k == kh_end(h)) {                                    \ // kの位置が削除済みだったら、del_kに記録
+      del_k = k;                                                      \
+    }                                                                 \
+    k = (k+(++step)) & khash_mask(h);                                 \ // kの位置が空でなく、削除済みか、削除済み出ないけど、hash値が一致しない場合は、kを進める
+  }                                                                   \
+  if (del_k != kh_end(h)) {                                           \ // 上記で記録した削除済みのところが最後のbucketでなければ、
+    /* put at del */                                                  \ 
+    h->keys[del_k] = key;                                             \ // そこにキーを格納して、
+    h->ed_flags[del_k/4] &= ~__m_del[del_k%4];                        \
+    h->size++;                                                        \
+    if (ret) *ret = 2;                                                \
+    return del_k;                                                     \ // その位置del_kを返す
+  }                                                                   \
+  else {                                                              \ // 削除済みのところが最後のbucketである場合は、
+    /* put at empty */                                                \
+    h->keys[k] = key;                                                 \ // 上記でも求めたkの位置(空き領域)にキーを格納して
+    h->ed_flags[k/4] &= ~__m_empty[k%4];                              \
+    h->size++;                                                        \
+    h->n_occupied++;                                                  \
+    if (ret) *ret = 1;                                                \
+    return k;                                                         \ // その位置kを返す
+  }                                                                   \
+}                                                                     \
+```
+
+# 参考
+* [mrubyのkhashとHashの高速化](http://d.hatena.ne.jp/mirichi/20140413/p1)
+* [mrubyのハッシュ](http://d.hatena.ne.jp/mirichi/20130706/p1)
