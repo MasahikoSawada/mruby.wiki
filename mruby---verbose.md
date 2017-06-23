@@ -47,5 +47,3 @@ file: ../work/hash.rb
 
 2
 ```
-
-## 解説
